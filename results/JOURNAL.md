@@ -500,3 +500,63 @@ Split by whether the perfect-crop run's first zoom landed where the clean run zo
 - Live vs composed: on the 923 restored blurred images live self-decide = 77.0 = always-restore 77.0, so composing answers from existing never/always runs is valid (used in B2).
 - Stage-1 cost: ~5,900 prompt tokens per full-size image (~46% of a stage-2 episode's ~12,800). Whole-image Restormer ~10 s per image on clean and blurred alike (throttled RTX 3090; `results/b2/restore_cost.json`).
 - Verdict: for motion blur DeepEyes can decide by itself and reaches the oracle, but since false alarms cost no accuracy, always-restore is already close (82.9 vs 83.4). The value of deciding is compute (restoration GPU time ≈ half of always-restore), not accuracy. `results/b1/report.pdf` (+ `report_zh.pdf`) is the group-discussion summary.
+
+### B2: the same decision for low resolution (no: DeepEyes cannot see it; follow-ups with canonical size and ×8)
+- **What.** As B1, but lowres ×4 (severity 2) and restorer SwinIR (`sr_swinir`) or bicubic. Decision-only runs (`--policy decide`), accuracy **composed** from existing full runs (restore → o2 global SwinIR / e2 global bicubic, keep → e1 none). New decision variants in `src/agent.py`: `yn_lr` ("Is this image too low in resolution to read its text reliably?"), `qyn_lr` ("You will be asked: <question> Would upscaling the image to a higher resolution first help you answer it?"), `probe6_lr` (E5a 6-way probe, restore iff "low resolution"), plus the B1 blur wording `yn` as a control. Size rules (no model): short side < 400 px (`rules_image.json`) and < 600 px (post hoc).
+- **Commands.** `explore/b2_lowres_decide.sh` (queue files `queues/b2_gpu.txt`, `b2_decide.txt`, `b2_canon.txt`, `b2_lowres3.txt`); restoration cost `explore/b2_restore_cost.py` in a GPU window → `results/b2/restore_cost.json`. Tag `b2`, n=1000 per half, 0 errors, 0 unparsed in all runs.
+
+| decision (lowres ×4) | restored lowres | restored clean | bal. acc | lowres acc (SwinIR, composed) | vs never | vs always SwinIR |
+|---|---|---|---|---|---|---|
+| yn (blur wording) | 2.1 | 1.1 | 50.5 | 67.7 | +1/−2 | +43/−141 |
+| yn_lr | 5.1 | 1.3 | 51.9 | 68.1 | +6/−3 | +42/−136 |
+| **qyn_lr** | 42.4 | 19.6 | 61.4 | **73.4** | +77/−21, p<1e-7 | +24/−65, p<1e-4 |
+| probe6_lr | 1.0 | 0.7 | 50.2 | 68.0 | +3/−1 | +44/−139 |
+| size rule < 400 px | 62.5 | 0.1 | 81.2 | 72.9 | +80/−29 | +16/−62 |
+| size rule < 600 px (post hoc) | 88.8 | 0.5 | 94.2 | 77.5 | +134/−37 | +8/−8 |
+| never / always bicubic / always SwinIR | 0 / 100 / 100 | | | 67.8 / 75.9 / 77.5 | | |
+
+- Three of four prompts are at chance. qyn_lr is the only one with signal, and it follows question difficulty rather than resolution: it asks to upscale 54.7% of the questions the never-restore run gets wrong vs 36.6% of those it gets right, and 19.6% of clean images. The pre-registered size rule matches it with no model call and almost no false alarms.
+- Why: Qwen2.5-VL encodes the image at its native size; a bicubic-downscaled image is a small, sharp image (fewer patches, each clean), so nothing in the pixels is wrong. Same as E5a.
+- Restoration cost (50 images per row, throttled GPU): SwinIR 6.9 s per lowres image but 47.6 s per clean image (≈16× more pixels, still ×4 then resized back); bicubic < 0.3 s. Per 1000 + 1000 images: always SwinIR 15.2 GPU-h, oracle 1.9, qyn_lr 3.4, size rule 1.2, always bicubic 0.1.
+
+**Follow-up 1: make resolution visible (canonical size for stage 1 only).** Variants `yn_c2048` / `qyn_c2048`: the same question, options and shuffle as `yn` / `qyn`, but the stage-1 image is first resized (bicubic) to long side 2048 (`split_canon`, `canonical` in `src/agent.py`; stage 2 unchanged). A ×4 image is enlarged ~2–5× and looks soft; a clean one is mostly shrunk. CPU check on 100 images: mean |Laplacian| at long side 2048 is lower for the lowres version in 100/100 pairs (median ratio 0.15).
+
+| decision (lowres ×4) | restored lowres | restored clean | bal. acc | lowres acc (SwinIR) | vs never | vs qyn_lr |
+|---|---|---|---|---|---|---|
+| yn | 2.1 | 1.1 | 50.5 | 67.7 | +1/−2 | |
+| **yn_c2048** | 7.1 | 1.2 | 53.0 | 68.1 | +9/−6, p=0.61 | +18/−71 |
+| qyn_lr | 42.4 | 19.6 | 61.4 | 73.4 | +77/−21 | |
+| **qyn_c2048** | 45.5 | 25.1 | 60.2 | 74.4 | +86/−20 | +32/−22, p=0.22 |
+
+- The canonical size barely moves the blur question (2.1 → 7.1%), and the restore rate does not depend on how much the image was enlarged (7.4% for originals of long side 1024–2048, enlarged ~4.7×; 7.1% for ≥ 3000, ~2.1×). The model answers "readable", not "blurry": large text stays readable after ×4.
+- qyn_c2048 agrees with qyn_lr on 76.1% of lowres images and false-alarms more (25.1%), mostly on clean images that were *shrunk* for the query (36.0% vs 16.8% enlarged), so it is not reacting to visible softness either. Stage-1 tokens rise to ~3,670 per image for both halves.
+
+**Follow-up 2: a stronger degradation (lowres ×8, severity 3).** Decision-only `yn` and `yn_c2048` on lowres3 (clean half shared). Composed with e1 lowres3 none (57.1), o2 global SwinIR ×8 (59.6), e2 global bicubic (62.8).
+
+| decision | restored ×4 → ×8 | restored clean | bal. acc ×4 → ×8 | ×8 acc composed (SwinIR / bicubic) | vs never (SwinIR) |
+|---|---|---|---|---|---|
+| yn | 2.1 → 3.5 | 1.1 | 50.5 → 51.2 | 57.8 / 57.3 | +8/−1 |
+| **yn_c2048** | 7.1 → **49.4** | 1.2 | 53.0 → **74.1** | 57.4 / 59.2 | +59/−56, p=0.85 |
+
+- At ×8 the canonical-size blur question works as a detector (49.4% vs 1.2%, more on originals of long side 1024–2048, 55.8%), while the native-size `yn` still never fires. So the ×4 degradation was too mild to be visible, and the native size hides it entirely.
+- But at ×8 restoration no longer pays: always SwinIR ×8 +2.5 (p=0.11), always bicubic +5.7. The decision does not pick the questions restoration fixes (+59/−56).
+- The dilemma for low resolution: at ×4 restoration helps (+9.7) but the model cannot see the problem; at ×8 it can see it but restoration barely helps. In both cases always-bicubic (0.1 GPU-h) beats every model-based decision.
+- Verdict: self-decision does not transfer from motion blur to low resolution. Report it as a perception limit of the VLM (resolution is invisible at native size) and keep the size rule or always-bicubic as the low-resolution policy.
+
+### O4 (addendum): lowres ×8, zoom forced to the clean-run box
+- **Commands.** `explore/o4_ocr_fixed_box.sh` (loop extended with `lowres 3`; queue `queues/o4_lowres3.txt`), tag `o4`, n=1000 each, 0 errors. Same override check as O4: the first zoom box equals the clean-run box mapped to the ×8 input (boxes are tiny, e.g. 18×9 px).
+
+| | lowres ×4 | lowres ×8 | ×8 vs none |
+|---|---|---|---|
+| none | 67.8 | 57.1 | |
+| right place, degraded crop | 68.9 | **57.2** | +35/−34, p=1 |
+| perfect crop, model's own place (E2b) | 70.3 | 61.0 | +75/−36, p<0.001 |
+| **right place + perfect crop** | 74.2 | **69.0** | +150/−31, p<1e-19 |
+| global bicubic (E2) | 75.9 | 62.8 | +141/−84 |
+| global SwinIR (O2) | 77.5 | 59.6 | +126/−101 |
+| clean image | 88.7 | 88.7 | |
+
+- Same pattern as O4, stronger: fixing the place alone does nothing (+0.1), the perfect crop alone gives +3.9, both together +11.9 (more than additive; at the perfect crop, fixing the place adds +117/−37).
+- Of the 31.6 points ×8 loses, about 12 come back with a perfect crop at the right place and about 20 remain: the degraded full view itself (context: which sign or line the question is about). At ×4 the remainder is 14.5.
+- Unlike ×4 (right place + perfect crop 74.2 vs global bicubic 75.9, p=0.25), at ×8 the crop oracle beats whole-image restoration (69.0 vs 62.8, +171/−109, p<0.001): from 1/8 resolution the restored whole image no longer gives a readable crop. Zoom localization (O0 script): ×8 none 41.7% same place as clean, global bicubic 60.9%, global SwinIR 62.5% (×4 restored: ~71.5%).
+- Verdict: at ×8 the loss is mostly in the full view (~60%) and the rest needs both localization and a readable crop; neither real restorer reaches either. The untested ceiling is global bicubic + perfect crop at ×8 (O3-style).
