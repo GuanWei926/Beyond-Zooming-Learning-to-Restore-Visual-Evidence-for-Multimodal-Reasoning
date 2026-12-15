@@ -16,6 +16,9 @@ Policies (cfg.policy):
   rule_global     rules.py classifies the WHOLE degraded image; matched restorer applied globally
   self_global     stage 1: a separate single-turn query (decide()) asks the model whether the whole image
                   should be restored; if yes, cfg.tool is applied globally (Experiment B)
+  hybrid_global   B3: a no-reference size rule first (short side < cfg.rules["short_side_max"] -> cfg.sr_tool,
+                  low resolution is invisible to the model); otherwise the self_global stage-1 query decides
+                  whether cfg.tool (deblurring) is applied globally
   prompt_generic  image_restore_tool exposed in the prompt; implementation = cfg.restore_impl
   prompt_typed    typed image_restore_tool (degradation arg) exposed; impl = FAMILY_TOOL[arg]
   placebo         image_restore_tool exposed but returns the crop unchanged
@@ -257,7 +260,13 @@ class Episode:
             fam = rules.classify(feat, cfg.rules)
             self.log["rule_features"], self.log["rule_family"] = feat, fam
             tool = restorers.FAMILY_TOOL[fam]
-        elif cfg.policy == "self_global":
+        elif cfg.policy == "hybrid_global" and min(full.size) < cfg.rules["short_side_max"]:
+            # = rules.features(full)["short_side"], without computing the other features
+            self.log["size_rule"] = True
+            tool = cfg.sr_tool
+        elif cfg.policy in ("self_global", "hybrid_global"):
+            if cfg.policy == "hybrid_global":
+                self.log["size_rule"] = False
             # stage 1 on the degraded image as DeepEyes would see it; its tokens stay out of prompt_tokens
             try:
                 d = await decide(self.client, self.model, s, cfg, to_model_size(full), self.dir)
@@ -378,32 +387,53 @@ async def probe(client, model, sample, cfg, work_dir, region="full"):
     return txt, opts, labels
 
 
-DECIDE_VARIANTS = ("yn", "qyn", "probe6")
+DECIDE_VARIANTS = ("yn", "qyn", "probe6", "yn_lr", "qyn_lr", "probe6_lr", "yn_c2048", "qyn_c2048")
+# probe6 variants: the E5a 6-way probe; restore iff the predicted family is the target family
+PROBE_TARGET = {"probe6": "blur", "probe6_lr": "lowres"}
+
+
+def split_canon(variant):
+    """'<base>_c<N>' -> (base, N): same query as <base>, but the image is first resized (bicubic) to long
+    side N, so a low-resolution image is enlarged and looks blurry. Otherwise (variant, None)."""
+    base, sep, side = variant.rpartition("_c")
+    return (base, int(side)) if sep and side.isdigit() else (variant, None)
+
+
+def canonical(img, side):
+    """Bicubic resize to long side `side` (up or down), then to the model's 28-px grid."""
+    w, h = img.size
+    s = side / max(w, h)
+    return to_model_size(img.resize((max(28, round(w * s)), max(28, round(h * s))), Image.BICUBIC))
 
 
 def decide_query(variant, sample):
     """(question, options, labels) of the stage-1 decision query, options shuffled per sample."""
-    if variant == "probe6":   # the E5a probe as is (same question, same shuffle)
+    variant, _ = split_canon(variant)
+    if variant in PROBE_TARGET:   # the E5a probe as is (same question, same shuffle)
         opts, labels = shuffled(prompts.PROBE_OPTIONS, prompts.PROBE_LABELS, "probe", sample.id)
         return prompts.PROBE_QUESTION, opts, labels
-    opts, labels = shuffled(prompts.DECIDE_YN_OPTIONS, prompts.DECIDE_YN_LABELS, "decide", sample.id)
-    if variant == "yn":
-        return prompts.DECIDE_YN_QUESTION, opts, labels
-    if variant == "qyn":
+    lr = variant.endswith("_lr")
+    base = variant[:-3] if lr else variant
+    opts, labels = shuffled(prompts.DECIDE_LR_OPTIONS if lr else prompts.DECIDE_YN_OPTIONS,
+                            prompts.DECIDE_YN_LABELS, "decide", sample.id)
+    if base == "yn":
+        return (prompts.DECIDE_LR_QUESTION if lr else prompts.DECIDE_YN_QUESTION), opts, labels
+    if base == "qyn":
         q = sample.question.strip()
         if q and q[-1] not in ".?!:":
             q += "."
-        return prompts.DECIDE_QYN_TMPL.format(question=q), opts, labels
+        return (prompts.DECIDE_QLR_TMPL if lr else prompts.DECIDE_QYN_TMPL).format(question=q), opts, labels
     raise ValueError(f"unknown decide prompt {variant}")
 
 
 def parse_decision(text, options, labels, variant):
     """Stage-1 answer -> (restore, parsed). Unparsable -> (False, False)."""
+    variant, _ = split_canon(variant)
     letter = scoring.extract_choice(text, options)
     if letter is None or ord(letter) - 65 >= len(labels):
         return False, False
     label = labels[ord(letter) - 65]
-    return (label == "blur") if variant == "probe6" else (label == "restore"), True
+    return (label == PROBE_TARGET[variant]) if variant in PROBE_TARGET else (label == "restore"), True
 
 
 async def decide(client, model, sample, cfg, img, work_dir):
@@ -411,6 +441,9 @@ async def decide(client, model, sample, cfg, img, work_dir):
     image after to_model_size (what DeepEyes would see). The caller owns (and cleans up) work_dir."""
     variant = getattr(cfg, "decide_prompt", "yn")
     question, opts, labels = decide_query(variant, sample)
+    side = split_canon(variant)[1]
+    if side:
+        img = canonical(img, side)
     os.makedirs(work_dir, exist_ok=True)
     t0 = time.time()
     txt, resp = await ask_choice(client, model, img, os.path.join(work_dir, "decide.png"), question, opts)
@@ -418,7 +451,7 @@ async def decide(client, model, sample, cfg, img, work_dir):
     return {"decide_prompt": variant, "decide_text": txt, "decide_letter": scoring.extract_choice(txt, opts),
             "decide_options": opts, "decide_parsed": parsed, "restore": restore,
             "decide_prompt_tokens": resp.usage.prompt_tokens, "decide_completion_tokens": resp.usage.completion_tokens,
-            "decide_time": time.time() - t0}
+            "decide_time": time.time() - t0, "decide_input_size": list(img.size)}
 
 
 async def decide_only(client, model, sample, cfg, work_dir):

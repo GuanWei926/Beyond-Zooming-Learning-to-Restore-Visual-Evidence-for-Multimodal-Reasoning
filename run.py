@@ -28,7 +28,7 @@ def cond_name(a):
     pol = a.policy
     if a.policy in ("forced", "global"):
         pol += f"-{a.tool}"
-    if a.policy in ("rule", "rule_global") and a.rules_path:
+    if a.policy in ("rule", "rule_global", "hybrid_global") and a.rules_path:
         pol += "-" + os.path.splitext(os.path.basename(a.rules_path))[0]
     if a.policy == "prompt_generic":
         pol += f"-{a.restore_impl}"
@@ -36,6 +36,8 @@ def cond_name(a):
         pol += f"-{a.decide_prompt}-{a.tool}"
     if a.policy == "decide":
         pol += f"-{a.decide_prompt}"
+    if a.policy == "hybrid_global":
+        pol += f"-{a.decide_prompt}-{a.sr_tool}-{a.tool}"
     if getattr(a, "crop_tool", None):
         pol += f"+crop-{a.crop_tool}"
     if getattr(a, "box_from", None):
@@ -151,8 +153,20 @@ async def main(a):
         extra = f" zoom/sample={nz:.2f} restore/sample={nr:.2f} errors={err}"
         if a.policy == "self_global":
             extra += f" restore_rate={sum(bool(r.get('restore')) for r in recs) / len(recs) * 100:.1f}%"
+        if a.policy == "hybrid_global":
+            extra += (f" size_rule={sum(bool(r.get('size_rule')) for r in recs) / len(recs) * 100:.1f}%"
+                      f" restore_rate={sum(bool(r.get('global_tool')) for r in recs) / len(recs) * 100:.1f}%")
     print(f"[result] {cond_name(a)} n={len(recs)} acc={acc * 100:.2f} [{lo * 100:.1f},{hi * 100:.1f}] "
           f"unparsed={unparsed * 100:.1f}%{extra}", flush=True)
+
+
+def check_args(a):
+    """Argument combinations argparse cannot express; returns an error message or None."""
+    if a.policy in ("self_global", "hybrid_global") and a.tool in (None, "identity"):
+        return f"--policy {a.policy} requires --tool (e.g. deblur_motion)"
+    if a.policy == "hybrid_global" and not a.rules_path:
+        return "--policy hybrid_global requires --rules_path (its short_side_max is the size rule)"
+    return None
 
 
 def build_parser():
@@ -164,8 +178,9 @@ def build_parser():
     p.add_argument("--severity", type=int, default=0)
     p.add_argument("--policy", default="none",
                    choices=["none", "forced", "oracle", "rule", "clean_crop", "global", "prompt_generic", "prompt_typed",
-                            "placebo", "probe", "rule_global", "self_global", "decide"])
+                            "placebo", "probe", "rule_global", "self_global", "decide", "hybrid_global"])
     p.add_argument("--tool", default="identity")
+    p.add_argument("--sr_tool", default="bicubic", help="hybrid_global: restorer when the size rule fires")
     p.add_argument("--restore_impl", default="oracle", help="implementation behind the generic restore tool")
     p.add_argument("--return_both", action="store_true", help="return original + restored crop")
     p.add_argument("--rules_path", default=None)
@@ -189,8 +204,8 @@ def build_parser():
 if __name__ == "__main__":
     p = build_parser()
     a = p.parse_args()
-    if a.policy == "self_global" and a.tool in (None, "identity"):
-        p.error("--policy self_global requires --tool (e.g. deblur_motion)")
+    if (err := check_args(a)):
+        p.error(err)
     # short name of the box source for the output file name, e.g. results/e1/mmerw_ocr__clean__none... -> e1clean
     a.box_from_name = None
     if a.box_from:

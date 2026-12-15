@@ -80,3 +80,10 @@ DECIDE_YN_QUESTION = ("Is this image too blurry to read its text reliably? "
 # question-aware variant: the question the model will have to answer, without its answer options
 DECIDE_QYN_TMPL = ("You will be asked: {question} Would deblurring the image first help you answer it? "
                    "Answer with the option's letter from the given choices directly.")
+
+# Experiment B2: the same two-stage decision, worded for low resolution (restorer = super-resolution)
+DECIDE_LR_OPTIONS = ["Yes, it is low-resolution and should be upscaled first", "No, its resolution is high enough to read"]
+DECIDE_LR_QUESTION = ("Is this image too low in resolution to read its text reliably? "
+                      "Answer with the option's letter from the given choices directly.")
+DECIDE_QLR_TMPL = ("You will be asked: {question} Would upscaling the image to a higher resolution first help you "
+                   "answer it? Answer with the option's letter from the given choices directly.")

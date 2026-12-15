@@ -167,3 +167,79 @@ def test_decide_query_shuffle():
     # both orders occur across ids (the salt actually shuffles)
     firsts = {agent.decide_query("yn", SimpleNamespace(id=str(i), question="q"))[2][0] for i in range(20)}
     assert firsts == {"restore", "keep"}
+
+
+def test_lowres_decide_variants():
+    from types import SimpleNamespace
+    from src import prompts
+    s = SimpleNamespace(id="ocr_42", question="What is the number on the sign?")
+    # yn_lr / qyn_lr: low-res wording, same labels and same per-sample order as yn
+    q, opts, labels = agent.decide_query("yn_lr", s)
+    assert q == prompts.DECIDE_LR_QUESTION and sorted(opts) == sorted(prompts.DECIDE_LR_OPTIONS)
+    assert labels == agent.decide_query("yn", s)[2]
+    q2, opts2, _ = agent.decide_query("qyn_lr", s)
+    assert opts2 == opts and q2.startswith("You will be asked: What is the number on the sign? Would upscaling")
+    a = "ABCDEF"[labels.index("restore")]
+    k = "ABCDEF"[labels.index("keep")]
+    for v in ("yn_lr", "qyn_lr"):
+        assert agent.parse_decision(a, opts, labels, v) == (True, True)
+        assert agent.parse_decision(f"({k})", opts, labels, v) == (False, True)
+        assert agent.parse_decision("not sure", opts, labels, v) == (False, False)
+    # probe6_lr: the same probe query as probe6, restore iff "lowres" is chosen
+    assert agent.decide_query("probe6_lr", s) == agent.decide_query("probe6", s)
+    popts, plabels = prompts.PROBE_OPTIONS, prompts.PROBE_LABELS   # A clean, B lowres, C blur
+    assert agent.parse_decision("B", popts, plabels, "probe6_lr") == (True, True)
+    assert agent.parse_decision("C.", popts, plabels, "probe6_lr") == (False, True)
+    assert agent.parse_decision("B", popts, plabels, "probe6") == (False, True)
+    assert agent.parse_decision("garbage", popts, plabels, "probe6_lr") == (False, False)
+
+
+def test_cond_name_lowres_policies():
+    import run
+    a = _args("--bench", "mmerw_ocr", "--degradation", "lowres", "--severity", "2", "--policy", "self_global",
+              "--decide_prompt", "yn_lr", "--tool", "sr_swinir")
+    assert run.cond_name(a) == "mmerw_ocr__lowres2__self_global-yn_lr-sr_swinir"
+    a = _args("--bench", "mmerw_ocr", "--policy", "decide", "--decide_prompt", "probe6_lr")
+    assert run.cond_name(a) == "mmerw_ocr__clean__decide-probe6_lr"
+
+
+def test_canonical_decide_variants():
+    import run
+    from types import SimpleNamespace
+    from PIL import Image
+    s = SimpleNamespace(id="mmerw/x/1", question="What is the price")
+    assert agent.split_canon("yn_c2048") == ("yn", 2048)
+    assert agent.split_canon("qyn_lr") == ("qyn_lr", None)
+    assert agent.split_canon("yn") == ("yn", None)
+    # same question, options and shuffle as the base variant; only the image differs
+    assert agent.decide_query("yn_c2048", s) == agent.decide_query("yn", s)
+    assert agent.decide_query("qyn_c2048", s) == agent.decide_query("qyn", s)
+    _, opts, labels = agent.decide_query("yn_c2048", s)
+    letter = "ABCDE"[labels.index("restore")]
+    assert agent.parse_decision(letter, opts, labels, "yn_c2048") == (True, True)
+    assert agent.parse_decision("???", opts, labels, "qyn_c2048") == (False, False)
+    # small images are enlarged, large ones shrunk; long side ~2048 on the 28-px grid
+    for size in [(959, 539), (3836, 2156), (300, 800)]:
+        out = agent.canonical(Image.new("RGB", size), 2048)
+        assert abs(max(out.size) - 2048) <= 14 and out.size[0] % 28 == 0 and out.size[1] % 28 == 0
+    a = _args("--bench", "mmerw_ocr", "--degradation", "lowres", "--severity", "2", "--policy", "decide",
+              "--decide_prompt", "qyn_c2048")
+    assert run.cond_name(a) == "mmerw_ocr__lowres2__decide-qyn_c2048"
+
+
+def test_hybrid_global_args_and_name():
+    """B3 hybrid: size rule -> sr_tool, else the stage-1 query -> tool. Needs --tool and --rules_path."""
+    import run
+    a = _args("--bench", "mmerw_ocr", "--degradation", "lowres", "--severity", "2", "--policy", "hybrid_global",
+              "--rules_path", "data/rules_image.json", "--tool", "deblur_motion")
+    assert run.check_args(a) is None
+    assert run.cond_name(a) == "mmerw_ocr__lowres2__hybrid_global-rules_image-yn-bicubic-deblur_motion"
+    a = _args("--bench", "mmerw_ocr", "--policy", "hybrid_global", "--rules_path", "data/rules_size_ocr.json",
+              "--sr_tool", "sr_swinir", "--tool", "deblur_motion")
+    assert run.cond_name(a) == "mmerw_ocr__clean__hybrid_global-rules_size_ocr-yn-sr_swinir-deblur_motion"
+    assert "--rules_path" in run.check_args(_args("--policy", "hybrid_global", "--tool", "deblur_motion"))
+    assert "--tool" in run.check_args(_args("--policy", "hybrid_global", "--rules_path", "data/rules_image.json"))
+    assert "--tool" in run.check_args(_args("--policy", "self_global"))
+    # --sr_tool does not enter the names of other policies
+    a = _args("--bench", "mmerw_ocr", "--policy", "self_global", "--tool", "deblur_motion", "--sr_tool", "sr_swinir")
+    assert run.cond_name(a) == "mmerw_ocr__clean__self_global-yn-deblur_motion"
