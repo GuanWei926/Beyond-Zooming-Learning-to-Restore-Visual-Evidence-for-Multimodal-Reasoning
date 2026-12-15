@@ -32,6 +32,10 @@ def cond_name(a):
         pol += "-" + os.path.splitext(os.path.basename(a.rules_path))[0]
     if a.policy == "prompt_generic":
         pol += f"-{a.restore_impl}"
+    if a.policy == "self_global":
+        pol += f"-{a.decide_prompt}-{a.tool}"
+    if a.policy == "decide":
+        pol += f"-{a.decide_prompt}"
     if getattr(a, "crop_tool", None):
         pol += f"+crop-{a.crop_tool}"
     if getattr(a, "box_from", None):
@@ -76,7 +80,21 @@ async def main(a):
         nonlocal n_done
         async with sem:
             wd = os.path.join(ROOT, "tmp", a.tag, re.sub(r"[^\w]", "_", cond_name(a) + "_" + s.id))
-            if a.policy == "probe":
+            if a.policy == "decide":
+                try:
+                    d = await agent.decide_only(client, model, s, a, wd)
+                except Exception as e:
+                    if any(k in type(e).__name__ for k in INFRA_ERRORS):
+                        print(f"[run] infra error {e}", flush=True)
+                        infra_errors.append(str(e))
+                        if len(infra_errors) >= 5:
+                            os._exit(3)
+                        return
+                    raise
+                true_degraded = a.degradation not in (None, "clean")
+                rec = {"id": s.id, "restore": d["restore"], **d, "true_degraded": true_degraded,
+                       "correct": d["restore"] == true_degraded}   # correct = right decision
+            elif a.policy == "probe":
                 try:
                     txt, opts, labels = await agent.probe(client, model, s, a, wd, a.probe_region)
                 except Exception as e:
@@ -119,18 +137,25 @@ async def main(a):
     fout.close()
     recs = [json.loads(l) for l in open(out_path)]
     acc, lo, hi = scoring.bootstrap_ci([r["correct"] for r in recs])
-    unparsed = sum(r["pred_letter"] is None for r in recs) / len(recs)
+    if a.policy == "decide":
+        unparsed = sum(not r["decide_parsed"] for r in recs) / len(recs)
+    else:
+        unparsed = sum(r["pred_letter"] is None for r in recs) / len(recs)
     extra = ""
-    if a.policy != "probe":
+    if a.policy == "decide":
+        extra = f" restore_rate={sum(r['restore'] for r in recs) / len(recs) * 100:.1f}%"
+    elif a.policy != "probe":
         nz = sum(sum(c.get("name") == "image_zoom_in_tool" for c in r["tool_calls"]) for r in recs) / len(recs)
         nr = sum(sum(c.get("name") == "image_restore_tool" for c in r["tool_calls"]) for r in recs) / len(recs)
         err = sum(r["status"] != "success" for r in recs)
         extra = f" zoom/sample={nz:.2f} restore/sample={nr:.2f} errors={err}"
+        if a.policy == "self_global":
+            extra += f" restore_rate={sum(bool(r.get('restore')) for r in recs) / len(recs) * 100:.1f}%"
     print(f"[result] {cond_name(a)} n={len(recs)} acc={acc * 100:.2f} [{lo * 100:.1f},{hi * 100:.1f}] "
           f"unparsed={unparsed * 100:.1f}%{extra}", flush=True)
 
 
-if __name__ == "__main__":
+def build_parser():
     p = argparse.ArgumentParser()
     p.add_argument("--bench", default="vstar")
     p.add_argument("--n", type=int, default=None)
@@ -139,7 +164,7 @@ if __name__ == "__main__":
     p.add_argument("--severity", type=int, default=0)
     p.add_argument("--policy", default="none",
                    choices=["none", "forced", "oracle", "rule", "clean_crop", "global", "prompt_generic", "prompt_typed",
-                            "placebo", "probe", "rule_global"])
+                            "placebo", "probe", "rule_global", "self_global", "decide"])
     p.add_argument("--tool", default="identity")
     p.add_argument("--restore_impl", default="oracle", help="implementation behind the generic restore tool")
     p.add_argument("--return_both", action="store_true", help="return original + restored crop")
@@ -149,6 +174,8 @@ if __name__ == "__main__":
     p.add_argument("--box_from", default=None,
                    help="result file whose first zoom box replaces the model's first zoom box (e.g. the clean run)")
     p.add_argument("--probe_region", default="full", choices=["full", "target"])
+    p.add_argument("--decide_prompt", default="yn", choices=list(agent.DECIDE_VARIANTS),
+                   help="stage-1 decision prompt for self_global / decide")
     p.add_argument("--max_turns", type=int, default=10)
     p.add_argument("--max_tokens", type=int, default=4096)
     p.add_argument("--keep_images", action="store_true")
@@ -156,7 +183,14 @@ if __name__ == "__main__":
     p.add_argument("--api_url", default="http://localhost:18900/v1")
     p.add_argument("--model", default=None)
     p.add_argument("--tag", default="debug")
+    return p
+
+
+if __name__ == "__main__":
+    p = build_parser()
     a = p.parse_args()
+    if a.policy == "self_global" and a.tool in (None, "identity"):
+        p.error("--policy self_global requires --tool (e.g. deblur_motion)")
     # short name of the box source for the output file name, e.g. results/e1/mmerw_ocr__clean__none... -> e1clean
     a.box_from_name = None
     if a.box_from:

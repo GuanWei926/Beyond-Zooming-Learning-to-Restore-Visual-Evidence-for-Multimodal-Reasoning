@@ -88,3 +88,82 @@ def test_gauss_kernel_matches_cv2():
 def test_map_box_and_box_map():
     assert agent.map_box((10, 20, 30, 40), (100, 100), (400, 200)) == (40, 40, 120, 80)
     assert agent.map_box((0, 0, 100, 100), (100, 100), (100, 100)) == (0, 0, 100, 100)
+
+
+def _args(*argv):
+    import run
+    a = run.build_parser().parse_args(list(argv))
+    a.box_from_name = None
+    return a
+
+
+def test_cond_name_existing_unchanged():
+    """Names of existing policies must stay byte-identical (they index files under results/)."""
+    import run
+    cases = {
+        ("--bench", "mmerw_ocr", "--policy", "none"): "mmerw_ocr__clean__none",
+        ("--bench", "mmerw_ocr", "--degradation", "motion_blur", "--severity", "2", "--policy", "none"):
+            "mmerw_ocr__motion_blur2__none",
+        ("--bench", "mmerw_ocr", "--degradation", "motion_blur", "--severity", "2", "--policy", "global",
+         "--tool", "deblur_motion"): "mmerw_ocr__motion_blur2__global-deblur_motion",
+        ("--bench", "mmerw_ocr", "--degradation", "lowres", "--severity", "2", "--policy", "global",
+         "--tool", "bicubic", "--crop_tool", "sr_swinir"): "mmerw_ocr__lowres2__global-bicubic+crop-sr_swinir",
+        ("--bench", "vstar", "--policy", "rule_global", "--rules_path", "data/rules_image.json"):
+            "vstar__clean__rule_global-rules_image",
+        ("--bench", "vstar", "--policy", "probe"): "vstar__clean__probe-full",
+        ("--bench", "vstar", "--policy", "prompt_typed"): "vstar__clean__prompt_typed",
+        ("--bench", "hr4k", "--policy", "forced", "--tool", "sr_esrgan"): "hr4k__clean__forced-sr_esrgan",
+    }
+    for argv, name in cases.items():
+        assert run.cond_name(_args(*argv)) == name, argv
+
+
+def test_cond_name_new_policies():
+    import run
+    a = _args("--bench", "mmerw_ocr", "--degradation", "motion_blur", "--severity", "2",
+              "--policy", "self_global", "--tool", "deblur_motion")
+    assert run.cond_name(a) == "mmerw_ocr__motion_blur2__self_global-yn-deblur_motion"
+    a = _args("--bench", "mmerw_ocr", "--policy", "self_global", "--decide_prompt", "qyn", "--tool", "deblur_motion")
+    assert run.cond_name(a) == "mmerw_ocr__clean__self_global-qyn-deblur_motion"
+    for v in ("yn", "qyn", "probe6"):
+        a = _args("--bench", "mmerw_ocr", "--policy", "decide", "--decide_prompt", v)
+        assert run.cond_name(a) == f"mmerw_ocr__clean__decide-{v}"
+
+
+def test_parse_decision():
+    from src import prompts
+    opts, labels = prompts.DECIDE_YN_OPTIONS, prompts.DECIDE_YN_LABELS     # A = restore, B = keep
+    for v in ("yn", "qyn"):
+        assert agent.parse_decision("A", opts, labels, v) == (True, True)
+        assert agent.parse_decision("A.", opts, labels, v) == (True, True)
+        assert agent.parse_decision("(B)", opts, labels, v) == (False, True)
+        assert agent.parse_decision("B. No, it is sharp enough to read", opts, labels, v) == (False, True)
+        assert agent.parse_decision("Yes", opts, labels, v) == (True, True)
+        assert agent.parse_decision("I cannot tell", opts, labels, v) == (False, False)
+        assert agent.parse_decision("", opts, labels, v) == (False, False)
+    # swapped order: the label, not the letter, decides
+    assert agent.parse_decision("A", opts[::-1], labels[::-1], "yn") == (False, True)
+    popts, plabels = prompts.PROBE_OPTIONS, prompts.PROBE_LABELS            # C = blur
+    assert agent.parse_decision("C", popts, plabels, "probe6") == (True, True)
+    assert agent.parse_decision("(A)", popts, plabels, "probe6") == (False, True)
+    assert agent.parse_decision("F.", popts, plabels, "probe6") == (False, True)
+    assert agent.parse_decision("Z", popts, plabels, "probe6") == (False, False)
+    assert agent.parse_decision("hmm", popts, plabels, "probe6") == (False, False)
+
+
+def test_decide_query_shuffle():
+    from types import SimpleNamespace
+    from src import prompts
+    s = SimpleNamespace(id="ocr_42", question="What is the number on the sign?")
+    q, opts, labels = agent.decide_query("yn", s)
+    assert sorted(opts) == sorted(prompts.DECIDE_YN_OPTIONS) and q == prompts.DECIDE_YN_QUESTION
+    assert [prompts.DECIDE_YN_LABELS[prompts.DECIDE_YN_OPTIONS.index(o)] for o in opts] == labels
+    assert agent.decide_query("yn", s) == (q, opts, labels)                  # deterministic
+    q2, opts2, _ = agent.decide_query("qyn", s)
+    assert opts2 == opts and q2.startswith("You will be asked: What is the number on the sign? Would")
+    # probe6 = exactly the E5a probe order (salt "probe")
+    _, p_opts, p_labels = agent.decide_query("probe6", s)
+    assert (p_opts, p_labels) == agent.shuffled(prompts.PROBE_OPTIONS, prompts.PROBE_LABELS, "probe", s.id)
+    # both orders occur across ids (the salt actually shuffles)
+    firsts = {agent.decide_query("yn", SimpleNamespace(id=str(i), question="q"))[2][0] for i in range(20)}
+    assert firsts == {"restore", "keep"}

@@ -14,6 +14,8 @@ Policies (cfg.policy):
   rule            every zoom crop is classified by rules.py and restored with the matched tool
   global          the whole input image is restored with cfg.tool before the episode
   rule_global     rules.py classifies the WHOLE degraded image; matched restorer applied globally
+  self_global     stage 1: a separate single-turn query (decide()) asks the model whether the whole image
+                  should be restored; if yes, cfg.tool is applied globally (Experiment B)
   prompt_generic  image_restore_tool exposed in the prompt; implementation = cfg.restore_impl
   prompt_typed    typed image_restore_tool (degradation arg) exposed; impl = FAMILY_TOOL[arg]
   placebo         image_restore_tool exposed but returns the crop unchanged
@@ -29,16 +31,18 @@ Orthogonal options (OCR phase):
                   "unreadable detail".
 """
 import asyncio
+import hashlib
 import json
 import math
 import os
+import random
 import re
 import shutil
 import time
 
 from PIL import Image
 
-from . import degrade, prompts, restorers, rules
+from . import degrade, prompts, restorers, rules, scoring
 
 IMAGE_FACTOR = 28
 MIN_PIXELS = 4 * 28 * 28
@@ -253,6 +257,18 @@ class Episode:
             fam = rules.classify(feat, cfg.rules)
             self.log["rule_features"], self.log["rule_family"] = feat, fam
             tool = restorers.FAMILY_TOOL[fam]
+        elif cfg.policy == "self_global":
+            # stage 1 on the degraded image as DeepEyes would see it; its tokens stay out of prompt_tokens
+            try:
+                d = await decide(self.client, self.model, s, cfg, to_model_size(full), self.dir)
+            except Exception as e:
+                self.log.update(status=f"error: {type(e).__name__}: {str(e)[:300]}", pred="", has_answer=False,
+                                global_tool=None, time=time.time() - t_start)
+                if not cfg.keep_images:
+                    shutil.rmtree(self.dir, ignore_errors=True)
+                return self.log
+            self.log.update(d)
+            tool = cfg.tool if d["restore"] else None
         self.log["global_tool"] = tool
         if tool is not None and tool != "identity":
             cache = global_cache_path(s.id, self.deg, self.sev, tool)
@@ -322,6 +338,25 @@ class Episode:
         return self.log
 
 
+def shuffled(options, labels, salt, sid):
+    """Per-sample option order (md5 seed of salt + id) to cancel position bias."""
+    order = list(range(len(options)))
+    random.Random(int(hashlib.md5((salt + sid).encode()).hexdigest()[:8], 16)).shuffle(order)
+    return [options[i] for i in order], [labels[i] for i in order]
+
+
+async def ask_choice(client, model, img, path, question, options, max_tokens=64):
+    """Single-turn multiple-choice query on one image (no system prompt, greedy). Saves `img` to `path`
+    (must be under --allowed-local-media-path). Returns (text, response)."""
+    img.save(path, compress_level=1)
+    q = question + "\nOptions:" + prompts.format_options(options)
+    resp = await client.chat.completions.create(
+        model=model, temperature=0.0, max_tokens=max_tokens,
+        messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "file://" + os.path.abspath(path)}},
+                                               {"type": "text", "text": q}]}])
+    return resp.choices[0].message.content or "", resp
+
+
 async def probe(client, model, sample, cfg, work_dir, region="full"):
     """E5a: ask the model which degradation affects the image (or the GT target crop)."""
     os.makedirs(work_dir, exist_ok=True)
@@ -337,18 +372,60 @@ async def probe(client, model, sample, cfg, work_dir, region="full"):
         img = crop_for_model(img)
     else:
         img = to_model_size(full)
-    p = os.path.join(work_dir, "probe.png")
-    img.save(p, compress_level=1)
-    # shuffle the option order per sample to cancel position bias
-    import hashlib
-    import random
-    order = list(range(len(prompts.PROBE_OPTIONS)))
-    random.Random(int(hashlib.md5(("probe" + sample.id).encode()).hexdigest()[:8], 16)).shuffle(order)
-    opts = [prompts.PROBE_OPTIONS[i] for i in order]
-    q = prompts.PROBE_QUESTION + "\nOptions:" + prompts.format_options(opts)
-    resp = await client.chat.completions.create(
-        model=model, temperature=0.0, max_tokens=64,
-        messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "file://" + p}},
-                                               {"type": "text", "text": q}]}])
+    opts, labels = shuffled(prompts.PROBE_OPTIONS, prompts.PROBE_LABELS, "probe", sample.id)
+    txt, _ = await ask_choice(client, model, img, os.path.join(work_dir, "probe.png"), prompts.PROBE_QUESTION, opts)
     shutil.rmtree(work_dir, ignore_errors=True)
-    return resp.choices[0].message.content or "", opts, [prompts.PROBE_LABELS[i] for i in order]
+    return txt, opts, labels
+
+
+DECIDE_VARIANTS = ("yn", "qyn", "probe6")
+
+
+def decide_query(variant, sample):
+    """(question, options, labels) of the stage-1 decision query, options shuffled per sample."""
+    if variant == "probe6":   # the E5a probe as is (same question, same shuffle)
+        opts, labels = shuffled(prompts.PROBE_OPTIONS, prompts.PROBE_LABELS, "probe", sample.id)
+        return prompts.PROBE_QUESTION, opts, labels
+    opts, labels = shuffled(prompts.DECIDE_YN_OPTIONS, prompts.DECIDE_YN_LABELS, "decide", sample.id)
+    if variant == "yn":
+        return prompts.DECIDE_YN_QUESTION, opts, labels
+    if variant == "qyn":
+        q = sample.question.strip()
+        if q and q[-1] not in ".?!:":
+            q += "."
+        return prompts.DECIDE_QYN_TMPL.format(question=q), opts, labels
+    raise ValueError(f"unknown decide prompt {variant}")
+
+
+def parse_decision(text, options, labels, variant):
+    """Stage-1 answer -> (restore, parsed). Unparsable -> (False, False)."""
+    letter = scoring.extract_choice(text, options)
+    if letter is None or ord(letter) - 65 >= len(labels):
+        return False, False
+    label = labels[ord(letter) - 65]
+    return (label == "blur") if variant == "probe6" else (label == "restore"), True
+
+
+async def decide(client, model, sample, cfg, img, work_dir):
+    """Stage 1 of self_global: ask whether the whole image should be restored. `img` = the degraded whole
+    image after to_model_size (what DeepEyes would see). The caller owns (and cleans up) work_dir."""
+    variant = getattr(cfg, "decide_prompt", "yn")
+    question, opts, labels = decide_query(variant, sample)
+    os.makedirs(work_dir, exist_ok=True)
+    t0 = time.time()
+    txt, resp = await ask_choice(client, model, img, os.path.join(work_dir, "decide.png"), question, opts)
+    restore, parsed = parse_decision(txt, opts, labels, variant)
+    return {"decide_prompt": variant, "decide_text": txt, "decide_letter": scoring.extract_choice(txt, opts),
+            "decide_options": opts, "decide_parsed": parsed, "restore": restore,
+            "decide_prompt_tokens": resp.usage.prompt_tokens, "decide_completion_tokens": resp.usage.completion_tokens,
+            "decide_time": time.time() - t0}
+
+
+async def decide_only(client, model, sample, cfg, work_dir):
+    """`decide` policy: stage 1 alone, no episode."""
+    deg, sev = degrade.resolve(cfg.degradation, cfg.severity, sample.id)
+    full = degrade.apply(Image.open(sample.image_path).convert("RGB"), deg, sev, key=sample.id)
+    try:
+        return await decide(client, model, sample, cfg, to_model_size(full), work_dir)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)

@@ -70,3 +70,13 @@ PROBE_OPTIONS = ["No visible degradation (clean image)", "Low resolution (pixela
 PROBE_LABELS = ["clean", "lowres", "blur", "noise", "lowlight", "jpeg"]
 PROBE_QUESTION = ("Which type of image quality degradation most affects this image? "
                   "Answer with the option's letter from the given choices directly.")
+
+# Stage-1 decision for Experiment B (self_global): should the whole image be deblurred before the
+# unchanged DeepEyes episode? Separate single-turn query, so the DeepEyes prompt above stays untouched.
+DECIDE_YN_OPTIONS = ["Yes, it is blurry and should be deblurred first", "No, it is sharp enough to read"]
+DECIDE_YN_LABELS = ["restore", "keep"]
+DECIDE_YN_QUESTION = ("Is this image too blurry to read its text reliably? "
+                      "Answer with the option's letter from the given choices directly.")
+# question-aware variant: the question the model will have to answer, without its answer options
+DECIDE_QYN_TMPL = ("You will be asked: {question} Would deblurring the image first help you answer it? "
+                   "Answer with the option's letter from the given choices directly.")
