@@ -607,3 +607,47 @@ Split by whether the perfect-crop run's first zoom landed where the clean run zo
   - On a mixed text set, the hybrid (a free size rule for the degradation the model cannot see, the model's own yes/no for the one it can) reaches the oracle with the same restorers: 80.6 live vs 80.9 (p=0.54). It beats letting the model decide alone (+3.0) and the E3 image rules (+2.5).
   - Always-deblur is just as accurate (80.6), because neither error is expensive. Restormer barely hurts clean images (−0.9), and on ×4 images the restore-to-original-size step does the work. So, as in B1, deciding buys compute (less than half the GPU time), not accuracy.
   - Caveat: the size rule relies on clean images being large (MME-RealWorld, V*). On natively small images it would need a different threshold or a different cue.
+
+### B3 at severity 1: mild degradation (deciding now costs accuracy: always-deblur ≈ oracle, the hybrid is 1.5 points below)
+- **What.** Same design and analysis as B3, at the milder severity: every OCR question as clean, lowres ×2 (severity 1) and motion blur severity 1 (3000 pairs). Policies are composed from full runs of every (version, restorer) cell. The size threshold stays at the B3 value (800 px, `data/rules_size_ocr.json`), fixed before any severity-1 run. SwinIR is not used (×4 model). No live hybrid run: B3 showed composed = live within vLLM noise.
+- **Why.** In B1 and B3 (severity 2), deciding bought compute, not accuracy: always-deblur was as accurate as the best decision rule, because Restormer barely hurts clean images. That might hold only because severity-2 blur is easy to see. At severity 1 the defect is harder to see, and restoring might help less. This is the pre-registered follow-up of CLAUDE.md §8.
+- **Commands.**
+  - Queue: `explore/b3s1_mild.sh` (queue `queues/b3s1.txt`). GPU window for the `motion_blur1` and `lowres1` caches (deblur_motion, bicubic). Then, tag `b3s1`:
+    - `decide yn` on motion_blur1 and lowres1;
+    - motion_blur1: `none`, `global deblur_motion`, `global bicubic`;
+    - lowres1: `global bicubic`, `global deblur_motion`.
+  - Analysis: `python explore/b3_mixed.py --sev 1 --features`, then `python explore/b3_mixed.py --sev 1 --T 800 --write` (→ `results/b3s1/summary.md`).
+  - n=1000 per run, 0 errors.
+  - Reused: e1 clean none / lowres1 none, b3 clean bicubic, b1 clean deblur_motion, b1 clean yn decisions.
+- **New cells.**
+  - Blur 1: none **70.7** (clean 88.7, blur 2 59.5), deblur **86.1**, bicubic 71.1. Mild blur still costs 18 points, and Restormer recovers almost all of them.
+  - Lowres ×2: bicubic 85.3, Restormer 85.0 (none 80.2). As at ×4, the restore-to-original-size step does the work.
+- **Who detects what.**
+  - The model's yn fires on **52.7%** of blur-1 images (92.3% at severity 2) and on 1.2% of clean ones. The E3 Laplacian rule fires on 59.3% of blur-1 images, with 9.1% false alarms on clean ones.
+  - The size rule (< 800 px) fires on **62.5%** of lowres ×2 images (91.1% at ×4) and on 0.7% of clean ones. The model sees low resolution as rarely as at ×4 (yn 1.7%).
+- **Cost of the misses.**
+  - Blur-1 images the model calls sharp (473): none 77.0 vs deblur **87.3** (+60/−11, p=3e-9). Those it calls blurry (527): 65.1 vs 85.0.
+  - Lowres ×2 images the size rule misses (375): none 83.7 vs bicubic 86.7 (+23/−12, p=0.09). Those it catches (625): 78.1 vs 84.5.
+- **Threshold.** The hybrid is flat for 700–1200 px (84.7–84.9 pooled). 2-fold CV picked 700 and 1150 (test folds +1.0 to +1.2 over 400), consistent with the 800 px used.
+
+| policy (3000 pairs) | clean | lowres ×2 | blur 1 | pooled [95% CI] | vs always deblur | GPU-h / 3000 |
+|---|---|---|---|---|---|---|
+| never | 88.7 | 80.2 | 70.7 | 79.9 [78.4, 81.3] | +87/−280 | 0 |
+| always bicubic | 88.5 | 85.3 | 71.1 | 81.6 [80.1, 83.0] | | 0.2 |
+| size rule < 800 → bicubic | 88.7 | 84.2 | 70.8 | 81.2 [79.8, 82.6] | | 0.0 |
+| image rules (E3) → bicubic / deblur | 88.5 | 80.2 | 80.3 | 83.0 [81.6, 84.4] | | 2.0 |
+| model only (yn → deblur) | 88.7 | 80.4 | 81.2 | 83.4 [82.1, 84.8] | | 1.6 |
+| hybrid < 800: bicubic, else yn → deblur | 88.7 | 84.3 | 81.3 | 84.8 [83.4, 86.0] | +56/−102, p=3e-4 | 1.6 |
+| **always deblur** | 87.8 | 85.0 | 86.1 | **86.3 [85.0, 87.6]** | | 6.3 |
+| oracle (bicubic / deblur) | 88.7 | 85.3 | 86.1 | 86.7 [85.4, 87.9] | +39/−27, p=0.18 | 2.9 |
+
+- **Hybrid, pooled:**
+  - vs oracle: +23/−81, p=9e-9;
+  - vs model only: +67/−27, p=4e-5;
+  - vs image rules: +102/−49, p=2e-5.
+- **Verdict.**
+  - At mild severity, deciding costs accuracy. The best decision rule (the B3 hybrid) is 1.5 points below always-deblur (p=3e-4) and 1.9 below the oracle. Model-only is 2.9 below always-deblur.
+  - Almost all of the loss is on blur 1. The model's yes/no threshold is too strict: half of the mildly blurred images look "sharp enough" to it, yet deblurring them is still worth +10 points.
+  - Always-deblur is statistically tied with the oracle (−0.4, p=0.18), as at severity 2, because neither false alarm is expensive. Restormer on clean images costs −0.9; on lowres ×2 it upsamples like bicubic.
+  - The answer to "who should decide" therefore depends on severity. At severity 2 the hybrid matches the oracle at less than half the GPU time; at severity 1 only always-restore does. The model is a good detector of obvious blur, not of mild blur.
+  - Practical rule: restore by default if compute allows. Use the model or rules to skip restoration only when the degradation is known to be strong or compute matters more than ~1.5 points.
