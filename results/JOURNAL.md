@@ -651,3 +651,71 @@ Split by whether the perfect-crop run's first zoom landed where the clean run zo
   - Always-deblur is statistically tied with the oracle (−0.4, p=0.18), as at severity 2, because neither false alarm is expensive. Restormer on clean images costs −0.9; on lowres ×2 it upsamples like bicubic.
   - The answer to "who should decide" therefore depends on severity. At severity 2 the hybrid matches the oracle at less than half the GPU time; at severity 1 only always-restore does. The model is a good detector of obvious blur, not of mild blur.
   - Practical rule: restore by default if compute allows. Use the model or rules to skip restoration only when the degradation is known to be strong or compute matters more than ~1.5 points.
+
+### D1: mild defocus (gauss_blur 1): recoverable, but only by 3 points; the model's yn decision ties always-deblur
+- **What.**
+  - Setting: MME-RealWorld OCR with Gaussian defocus at severity 1 (σ 1.5 at 1024 px).
+  - Stage-1 `decide yn`: the B1 wording.
+  - Runs:
+    - `none`;
+    - whole-image restoration with Restormer-defocus (`deblur_defocus`, DPDD), Restormer-motion (`deblur_motion`, the B1/B3 pipeline tool) and DPIR with the true kernel (`deblur_dpir`).
+  - Policies on clean + defocus-1 (2000 pairs) are composed from full runs, with restorer `deblur_motion`. Clean cells reused: e1 clean none, b1 clean global deblur_motion, b1 clean yn decisions.
+- **Why.** At severity 2 no defocus restorer helped (O2 part 3: +1.0 / +1.8, n.s.), so "who decides" was moot there.
+  - If severity 1 is recoverable, defocus is a second "visible and recoverable" blur for self-decision.
+  - If it is not, it is "visible but unrecoverable" (any restore decision is wasted).
+  - Pre-registered gate: proceed to self-decision (D2) if a whole-image restorer is at least +3 over none and significant.
+- **Commands.**
+  - Queue: `explore/d1_defocus.sh` (queue `queues/d1.txt`). GPU window for the three `gauss_blur1` caches, then the 5 runs (tag `d1`).
+  - Analysis: `python explore/d1_analyze.py --write` (→ `results/d1/summary.md`).
+  - n=1000 per run, 0 errors, unparsed ≤ 0.2%.
+- **Recoverability** (defocus-1 half; clean none 88.7):
+
+| restorer | acc [95% CI] | vs none (McNemar) |
+|---|---|---|
+| none | 78.1 [75.4, 80.6] | |
+| deblur_defocus | **81.2** [78.7, 83.6] | +67/−36, p=0.003 |
+| deblur_motion | 81.0 [78.6, 83.3] | +57/−28, p=0.002 |
+| deblur_dpir (true kernel) | 78.0 [75.4, 80.5] | +62/−63, p=1 |
+
+  - **Restormer.** Mild defocus costs 10.6 points; both Restormers recover 3 of them. They are tied with each other (+37/−39, p=0.91), so the motion-trained pipeline tool loses nothing on defocus.
+  - **Comparison with other severities.**
+    - Defocus severity 2: Restormer-defocus +1.0, p=0.47; DPIR +1.8, p=0.18.
+    - Motion blur 1: Restormer +15.4, p=3e-28.
+    - Defocus becomes recoverable when milder, but only partly.
+  - **DPIR has the best fidelity but no accuracy gain.** Sanity check on 40 images (every 25th), PSNR vs clean:
+
+    | image | PSNR (dB) |
+    |---|---|
+    | blurred | 22.9 |
+    | Restormer-defocus | 23.6 |
+    | Restormer-motion | 23.1 |
+    | DPIR | **26.1** |
+
+    The kernel is therefore right. Yet DPIR gains on the images the model flags (69.9 → 72.4) and loses on the rest (84.6 → 82.4). Pixel fidelity is not readability for this model.
+- **Stage-1 yn decision.**
+  - Restore rate: **44.2%** on defocus-1 vs 1.2% on clean. For comparison, motion blur 1 is 52.7% and motion blur 2 is 92.3%.
+  - Agreement with motion blur 1 on the same questions: 73%. Of the disagreements, 176 were flagged only under motion blur 1 and 91 only under defocus 1.
+
+| defocus-1 split | n | clean none | none | deblur_defocus | deblur_motion | deblur_dpir |
+|---|---|---|---|---|---|---|
+| yn: restore | 442 | 87.3 | 69.9 | 76.0 | 75.1 | 72.4 |
+| yn: keep | 558 | 89.8 | 84.6 | 85.3 | 85.7 | 82.4 |
+
+  - The model flags the images that are actually hurt: they lose 17.4 points vs clean, while the kept ones lose 5.2.
+  - Restoring the flagged images helps (deblur_motion +37/−14, p=0.002). Restoring the missed ones does not (+20/−14, p=0.39).
+  - Unlike motion blur 1, where the misses were still worth +10, misses here are cheap.
+- **Policies** (clean + defocus-1, 2000 pairs, restorer deblur_motion, composed):
+
+| policy | restored | clean | defocus-1 | pooled [95% CI] | vs always deblur | vs oracle |
+|---|---|---|---|---|---|---|
+| never | 0% | 88.7 | 78.1 | 83.4 [81.7, 85.1] | +45/−65, p=0.07 | +28/−57, p=0.002 |
+| always deblur | 100% | 87.8 | 81.0 | 84.4 [82.8, 86.1] | | +8/−17, p=0.11 |
+| **model only (yn)** | 22.7% | 88.7 | 80.4 | **84.5** [83.0, 86.2] | +31/−28, p=0.79 | +14/−20, p=0.39 |
+| oracle | 50% | 88.7 | 81.0 | 84.9 [83.3, 86.6] | +17/−8, p=0.11 | |
+
+- **Verdict.**
+  - **Gate.** Mild defocus is recoverable, but barely: +3.1 (p=0.003) with either Restormer, against a 10.6-point loss. The gate (≥ +3, significant) is passed at the margin.
+  - **Self-decision is already answered by the composed table.** The model's yn decision ties always-deblur (84.5 vs 84.4, p=0.79) and the oracle (−0.4, p=0.39), while restoring only 23% of the images.
+  - **Why it works here but not on motion blur 1.** The model's 47%/53% miss rates are similar, but the defocus images it misses are only mildly hurt and not helped by restoration. Its visibility judgement lines up with recoverability here.
+  - **DPIR.** The true-kernel oracle is no upper bound for OCR accuracy: best PSNR (+3.1 dB), zero accuracy gain.
+  - **Remaining gap.** Clean images: 88.7. The best policy on defocus-1: 81.0. About 7.5 points of defocus damage remain unrecoverable by any restorer tried.
