@@ -560,3 +560,50 @@ Split by whether the perfect-crop run's first zoom landed where the clean run zo
 - Of the 31.6 points ×8 loses, about 12 come back with a perfect crop at the right place and about 20 remain: the degraded full view itself (context: which sign or line the question is about). At ×4 the remainder is 14.5.
 - Unlike ×4 (right place + perfect crop 74.2 vs global bicubic 75.9, p=0.25), at ×8 the crop oracle beats whole-image restoration (69.0 vs 62.8, +171/−109, p<0.001): from 1/8 resolution the restored whole image no longer gives a readable crop. Zoom localization (O0 script): ×8 none 41.7% same place as clean, global bicubic 60.9%, global SwinIR 62.5% (×4 restored: ~71.5%).
 - Verdict: at ×8 the loss is mostly in the full view (~60%) and the rest needs both localization and a readable crop; neither real restorer reaches either. The untested ceiling is global bicubic + perfect crop at ×8 (O3-style).
+
+### B3: who decides on a mixed text set? (a hybrid: size rule for low resolution, the model for blur; reaches the oracle, as does always-deblur)
+- **What.** Every OCR question as clean, lowres ×4 (severity 2) and motion blur (severity 2): 3000 (id, version) pairs. Each policy maps (version, id) to a whole-image restorer (none / bicubic / SwinIR / Restormer `deblur_motion`) before the unchanged DeepEyes episode. Policies are **composed** from full runs of every (version, restorer) cell (B1 showed composed = live), and the main one is also run **live** with a new policy `hybrid_global`: stage 1 = a size rule (short side < `short_side_max` → `--sr_tool`), else the B1 `yn` query (blurry → `--tool`); stage 2 unchanged (`src/agent.py`, `run.py`, `check_args`; test `test_hybrid_global_args_and_name`).
+- **Why.** B1 (blur: the model can decide) and B2 (low resolution: it cannot, a size rule can) each answered half of "who should decide". E5c tested a mix only on V* (n=573). This is the text version, with both degradations in one pool.
+- **Commands.** `explore/b3_mixed.sh`:
+  - part 1, queue `queues/b3_fill.txt`: GPU window for the `lowres2/deblur_motion` and `motion_blur2/bicubic` caches, then the missing cells `clean global bicubic`, `lowres2 global deblur_motion`, `motion_blur2 global bicubic`;
+  - part 2, queue `queues/b3_hybrid.txt`: `--policy hybrid_global --rules_path data/rules_size_ocr.json --decide_prompt yn --sr_tool bicubic --tool deblur_motion` on the three versions.
+
+  Analysis: `python explore/b3_mixed.py --features` (CPU, `results/b3/rule_features.jsonl`), then `python explore/b3_mixed.py --T 800 --write` (→ `results/b3/summary.md`). Tag `b3`, n=1000 per run, 0 errors. Reused cells: e1 none ×3, e2 lowres2 bicubic, o2 lowres2 SwinIR, b1 clean deblur, o2 blur deblur. Decisions: b1 live yn (clean, blur), b2 `decide-yn` (lowres2).
+- **New cells.**
+  - Clean + bicubic: 88.5 (none 88.7).
+  - Blur + bicubic: 58.6 (none 59.5).
+  - Lowres ×4 + Restormer: **76.0**, as good as bicubic (75.9). The whole-image path resizes every restored image back to the original resolution, so on ×4 images any restorer acts as an upsampler: the model gets ~16× more visual tokens, which is where most of the gain comes from (E2: bicubic ≈ SwinIR).
+- **Threshold.** The size threshold is not pre-registered on OCR: B2's 400 px came from V* (E3). Pooled accuracy of the hybrid is flat for 600–1000 px (80.4 bicubic / 80.9 SwinIR), since clean MME-RealWorld images have short side ≥ ~1000 px. 2-fold CV picked 550 and 950, and both test folds were +1.0 to +1.3 over 400. The live runs use **800 px** (`data/rules_size_ocr.json`), the middle of the plateau, chosen before any live run.
+
+| policy (3000 pairs) | clean | lowres ×4 | blur | pooled [95% CI] | vs oracle (SwinIR) | GPU-h / 3000 |
+|---|---|---|---|---|---|---|
+| never | 88.7 | 67.8 | 59.5 | 72.0 [70.4, 73.6] | +94/−376 | 0 |
+| always bicubic | 88.5 | 75.9 | 58.6 | 74.3 | +108/−320 | 0.2 |
+| size rule < 800 → SwinIR | 88.7 | 77.5 | 59.4 | 75.2 | +54/−240 | 1.9 |
+| model only (yn → deblur) | 88.7 | 67.7 | 76.6 | 77.7 | +45/−157 | 2.7 |
+| image rules (E3, `rules_image.json`) → SwinIR / deblur | 88.5 | 72.6 | 74.1 | 78.4 | +24/−114 | 3.8 |
+| always deblur | 87.8 | 76.0 | 78.0 | 80.6 [79.1, 82.0] | +51/−75, p=0.04 | 5.8 |
+| hybrid < 800: bicubic, else yn → deblur | 88.7 | 75.8 | 76.5 | 80.3 | +40/−72 | 2.7 |
+| hybrid < 800: SwinIR, else yn → deblur | 88.7 | 77.4 | 76.5 | 80.9 | +5/−21, p=0.003 | 4.6 |
+| **hybrid < 800, bicubic, live** | **88.8** | **75.9** | **77.2** | **80.6 [79.3, 82.0]** | +62/−85, p=0.07 | 2.7 |
+| oracle (bicubic / deblur) | 88.7 | 75.9 | 78.0 | 80.9 | +39/−55, p=0.12 | 2.9 |
+| oracle (SwinIR / deblur) | 88.7 | 77.5 | 78.0 | 81.4 [80.1, 82.8] | | 4.8 |
+
+- **Live vs composed.** Clean 88.8 vs 88.7, lowres 75.9 vs 75.8, blur 77.2 vs 76.5 (+14/−7, p=0.19). The stage-1 choice equals the composed one on 99.9–100% of images.
+- **Live hybrid, pooled:**
+  - vs oracle (bicubic / deblur): +45/−52, p=0.54;
+  - vs always deblur: +66/−65, p=1;
+  - vs model only: +152/−63, p<1e-8;
+  - vs image rules: +133/−58, p<1e-7;
+  - vs never: +364/−105.
+- **Who detects what.**
+  - The size rule fires on 91.1% of lowres images (live) and on 0.7% of clean and blurred ones.
+  - The model's yn fires on 92.3% of blurred images and on 1.2% of clean ones. On the same blurred images the E3 Laplacian rule fires on 83.0%, with 9.1% false alarms on clean OCR images (text documents have flat regions), so the model is the better blur detector here.
+  - The model cannot see low resolution (yn 2.1%), so model-only loses the whole lowres gain.
+- **Cost.**
+  - Stage-1 queries: only on images the size rule does not catch (2075 of 3000), ~5,800 prompt tokens each, i.e. ~4,000 per image overall (stage 2 ≈ 12,800).
+  - Restoration: hybrid (bicubic) 2.7 GPU-h per 3000 images vs always deblur 5.8 (Restormer on every full-size image), and an estimated 28.4 for always SwinIR (47.6 s per clean image).
+- **Verdict.**
+  - On a mixed text set, the hybrid (a free size rule for the degradation the model cannot see, the model's own yes/no for the one it can) reaches the oracle with the same restorers: 80.6 live vs 80.9 (p=0.54). It beats letting the model decide alone (+3.0) and the E3 image rules (+2.5).
+  - Always-deblur is just as accurate (80.6), because neither error is expensive. Restormer barely hurts clean images (−0.9), and on ×4 images the restore-to-original-size step does the work. So, as in B1, deciding buys compute (less than half the GPU time), not accuracy.
+  - Caveat: the size rule relies on clean images being large (MME-RealWorld, V*). On natively small images it would need a different threshold or a different cue.
