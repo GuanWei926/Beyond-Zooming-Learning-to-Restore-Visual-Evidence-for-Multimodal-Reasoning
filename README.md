@@ -10,6 +10,7 @@ MAI final project, team 11. Progress page for the team.
 1. **Restoring the zoomed region helps on text only for motion blur.** Restormer on the zoom crop gives +5.7 points (59.5 → 65.2, p<1e-7). On low resolution (SwinIR, Real-ESRGAN) and on defocus blur it gives nothing significant.
 2. **The reason is where the model zooms.** Under degradation, only 55–60% of the zooms land on the text the model reads in the clean image. Even a perfect crop at the right place gives at most +6 to +12.
 3. **Restoring the whole image before the episode works much better:** +9.7 for low resolution and +20 for motion blur, with the same restorers. Once the whole image is restored, restoring the crop adds almost nothing.
+4. **Who decides whether to restore the whole image? (B1–B3, D1)** In a separate first query, DeepEyes itself spots strong motion blur (92% of blurred images, 1% false alarms), but not low resolution (2%); a free image-size rule covers that. Together (the *hybrid*) they reach the oracle on a mixed text set (80.6 vs 80.9) with half the GPU time of always restoring. At a milder severity the model misses half of the blurred images, and restoring every image becomes the best policy.
 
 ## Status
 
@@ -21,8 +22,9 @@ MAI final project, team 11. Progress page for the team.
 | Plan point 2: restore tool offered through the prompt | done, zero-shot: it does not work |
 | Plan point 3: rule-based trigger | done: 99% correct on whole images |
 | Plan point 5: mixed degradations, and who identifies them | done: rules plus whole-image restoration +4.9; the model cannot identify most degradations |
+| **Experiment B: the model decides whether to restore the whole image** | done: motion blur (B1), low resolution (B2), mixed text set (B3), at two severities |
 | Plan point 4: RL fine-tuning | not done (out of scope for the compute we have) |
-| Text at a milder severity, closer to "hard to read" (O5) | not run |
+| Text at a milder severity, closer to "hard to read" (O5) | done for whole-image restoration: low resolution ×2 and motion blur 1 (B3 at severity 1), defocus 1 (D1) |
 | Real low-quality text images instead of synthetic degradations | not done |
 
 ## The pipeline and what we vary
@@ -84,6 +86,36 @@ On the clean image the model zooms to the text it needs and answers 88.7% right.
 
 The perfect-crop gain is almost entirely in the questions where the zoom is in the right place: at ×4, +4.7 there and 0.0 where it moved. A restored crop arrives after the model has already chosen where to look. A restored whole image fixes the choice itself.
 
+## Who decides whether to restore the whole image? (B1–B3, D1)
+Whole-image restoration works, but it was always on (or chosen by hand-made rules). Experiment B lets the model decide, without touching the DeepEyes prompt (E4 showed that any prompt change costs 1–4 points):
+1. **Stage 1, decision:** a separate single-turn query on the whole image: "Is this image too blurry to read its text reliably?" (yes / no, options shuffled).
+2. **Stage 2, answer:** the unchanged DeepEyes episode, on the restored image if stage 1 said yes, otherwise on the original.
+
+Policies are scored on every OCR question as clean, low resolution and motion blur (3000 pairs per severity). Their accuracy is composed from full runs of every (version, restorer) cell; live two-stage runs matched the composed numbers within vLLM noise (B1, B3).
+
+| policy (mixed text set, n=3000) | severity 2: lowres ×4, blur 2 | GPU-h | severity 1: lowres ×2, blur 1 | GPU-h |
+|---|---|---|---|---|
+| never restore | 72.0 | 0 | 79.9 | 0 |
+| always bicubic | 74.3 | 0.2 | 81.6 | 0.2 |
+| size rule only (short side < 800 px → bicubic) | 74.7 | 0 | 81.2 | 0 |
+| image rules (E3) → bicubic / deblur | 78.1 | 2.6 | 83.0 | 2.0 |
+| model only (yes → Restormer deblur) | 77.7 | 2.7 | 83.4 | 1.6 |
+| **hybrid: size rule → bicubic, else the model decides** | **80.3** (live 80.6) | 2.7 | 84.8 | 1.6 |
+| always deblur (Restormer) | 80.6 | 5.8 | **86.3** | 6.3 |
+| oracle (bicubic for low res, deblur for blur) | 80.9 | 2.9 | 86.7 | 2.9 |
+
+![Who decides, two severities](results/figures/b3_severity.png)
+
+| id | question | result |
+|---|---|---|
+| B1 | Can the model decide to deblur (motion blur 2)? | yes: restores 92.3% of blurred and 1.2% of clean images; 82.7 vs oracle 83.4 (p=0.11). Always deblur is as accurate (82.9): Restormer barely hurts clean images (−0.9), so deciding saves GPU time, not accuracy. |
+| B2 | The same for low resolution (×4)? | no: the model asks to restore 1–5% of low-resolution images, at chance. Qwen2.5-VL sees the image at its native size, so a downscaled image is small but sharp. A question-aware prompt follows question difficulty, not resolution. A size rule works with no model call. At ×8 (stage-1 image enlarged to 2048 px) the model sees it (49%), but restoration no longer helps. |
+| B3 | Mixed text set: who decides? | the hybrid: size rule for what the model cannot see, the model for what it can. Live 80.6 vs oracle 80.9 (p=0.54); +3.0 over the model alone, +2.5 over the E3 rules. |
+| B3 sev. 1 | The same at a milder severity | the model flags only 53% of blur-1 images, and the ones it misses are still worth +10 when deblurred (77 → 87). The hybrid falls 1.5 below always deblur (p=3e-4); always deblur ties the oracle. |
+| D1 | Mild defocus (σ 1.5): recoverable? | only partly: Restormer 78.1 → 81.2 (+3.1, p=0.003; clean 88.7). DPIR with the true kernel gives 78.0 despite the best PSNR (+3.1 dB). The model flags 44%, but the images it misses gain nothing from restoration, so here its decision ties always deblur (84.5 vs 84.4 on clean + defocus 1) while restoring 23% of the images. |
+
+**Takeaway:** the model judges whether a defect is *visible*, not whether restoring it *pays off*. That is good enough for strong blur and for mild defocus, but not for mild motion blur (misses still fixable) or low resolution (invisible). When restoration is cheap and faithful, restoring every image is the safe default; the hybrid buys back about half the GPU time when degradations are strong.
+
 ## Extension: other degradations, V*, and the experiment plan
 The same picture holds on objects (V*, 191 questions, ground-truth boxes) and on six degradation types.
 
@@ -112,9 +144,11 @@ The same picture holds on objects (V*, 191 questions, ground-truth boxes) and on
 ## What this suggests (open for discussion)
 Our reading of the results so far, to discuss with the team:
 - **For text, restore-then-zoom looks like the practical design:** pick a faithful restorer with the no-reference rules, restore the whole image, then let the model zoom. On mixed degradations this reached oracle level at no cost on clean images.
+- **Who decides (Experiment B):** a free size rule for low resolution plus the model's own yes/no for blur reaches the oracle at strong degradation with half the GPU time. At mild severity, restoring by default is better; the model's threshold for "too blurry" is too strict.
 - **Crop restoration as proposed has a real but narrow window.** It works when the degradation is invertible (motion blur) and the zoom is already on the text. Making the model call a restorer itself (points 2 and 5) would likely need training (point 4), since zero-shot it does not use the tool well.
 - **Possible next steps:**
-  - a milder severity (O5), closer to text that is hard but not impossible to read;
+  - defocus at severity 2: how often the model asks to restore an image that cannot be recovered (wasted GPU time);
+  - defocus in the mixed text set, and other degradations (low light) for the two-stage decision;
   - real low-quality text images instead of synthetic degradations;
   - other models besides DeepEyes-7B.
 
@@ -123,7 +157,8 @@ Reading order:
 1. this README;
 2. [`results/REPORT.md`](results/REPORT.md), the short report with every table;
 3. [`results/JOURNAL.md`](results/JOURNAL.md), every experiment with its script, result files and verdict;
-4. [`results/summary.md`](results/summary.md), every E condition with its 95% CI.
+4. [`results/summary.md`](results/summary.md), every E condition with its 95% CI;
+5. [`results/b2/report.pdf`](results/b2/report.pdf) ([中文](results/b2/report_zh.pdf)), the Experiment B report (B1–B3, both severities).
 
 **Text experiments (main focus, MME-RealWorld OCR, n=1000):**
 
@@ -135,8 +170,13 @@ Reading order:
 | O2 | Faithful restorers (SwinIR, Restormer, DPIR) on the crop vs the whole image | `o2_ocr_restorers.sh`, `o_check_restorers.py` | crop: +5.7 on motion blur only; whole image: +10 (low res), +20 (motion), ~0 (defocus) |
 | O3 | Crop restoration on top of a restored whole image | `o3_ocr_global_plus_crop.sh` | adds 0 to +0.6 (perfect crop: +1.5 to +2) |
 | O4 | Zoom forced to the right place | `o4_ocr_fixed_box.sh` | alone 0; with a perfect crop +6 to +12 |
+| B1 | Can the model decide to deblur the whole image? (motion blur) | `run.py --policy self_global` / `decide` | yes, reaches the oracle (82.7 vs 83.4) |
+| B2 | The same for low resolution | `b2_lowres_decide.sh`, `b2_restore_cost.py` | no: resolution is invisible to the model; a size rule works |
+| B3 | Mixed text set: model, rules, or a hybrid? | `b3_mixed.sh`, `b3_mixed.py` | hybrid = oracle (80.6 vs 80.9) at half the GPU time of always deblur |
+| B3 sev. 1 | The same at a milder severity | `b3s1_mild.sh`, `b3_mixed.py --sev 1` | always deblur best (86.3); the hybrid −1.5 |
+| D1 | Mild defocus: recoverable, and who decides? | `d1_defocus.sh`, `d1_analyze.py` | +3.1 with Restormer; the model's decision ties always deblur |
 
-Analysis of every OCR condition: `python explore/o_analyze.py`.
+Analysis of every OCR condition: `python explore/o_analyze.py`. Experiment B: `python explore/b3_mixed.py [--sev 1]`, `python explore/d1_analyze.py`, figure `python explore/make_b_figure.py`.
 
 **Extension experiments (V*, HR-Bench 4K, experiment plan):**
 
@@ -167,7 +207,7 @@ src/            reusable package
   scoring.py      option extraction, bootstrap CI, exact McNemar
 run.py          one condition = one call: python run.py --bench vstar --degradation lowres --severity 2 --policy global --tool bicubic --tag e2
 analyze.py      tables over result files; --write regenerates results/summary.{json,md}
-explore/        one script per experiment (o0 ... o4 for text, e0 ... e5c) + analysis and figure scripts
+explore/        one script per experiment (o0 ... o4 and b1 ... d1 for text, e0 ... e5c) + analysis and figure scripts
 scripts/        infrastructure: serve, queue runner, systemd launcher, GPU window, restoration precompute, data download
 results/        <tag>/<bench>__<degradation>__<policy>__<model>.jsonl (one record per question) + JOURNAL.md
 patches/        fixes to upstream code as .patch files (currently none, see patches/README.md)
@@ -229,6 +269,10 @@ Each result file has one JSON record per question: the full multi-turn transcrip
 | `placebo` | the same tool, but it returns the crop unchanged |
 | `clean_crop` | every zoom crop is replaced by the same region of the clean image (perfect restorer, E2b) |
 | `probe` | asks the model which degradation the image has (E5a) |
+| `self_global --tool T` | stage 1 asks the model whether the whole image should be restored; if yes, T is applied globally before the unchanged episode (B1) |
+| `decide` | stage 1 only, no episode: records the decision (B1, B2) |
+| `hybrid_global --rules_path F --sr_tool T1 --tool T2` | short side below `short_side_max` in F → T1 (e.g. bicubic); otherwise the stage-1 query decides on T2 (B3) |
+| `--decide_prompt V` | stage-1 wording: `yn` (blur, default), `qyn` (question-aware), `probe6` (E5a probe), `*_lr` (low-resolution wording), `*_c2048` (image resized to long side 2048 first) |
 | `--crop_tool T\|clean` | (with any policy) also restore every zoom crop from the degraded image with T, or replace it by the clean crop (O3) |
 | `--box_from FILE` | (with any policy) the first zoom box is replaced by the first zoom box in FILE, e.g. the clean run (O4) |
 </details>
