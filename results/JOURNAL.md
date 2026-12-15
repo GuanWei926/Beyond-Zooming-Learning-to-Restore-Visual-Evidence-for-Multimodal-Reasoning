@@ -481,3 +481,22 @@ Split by whether the perfect-crop run's first zoom landed where the clean run zo
 - Restoring the whole image already moves the zoom back to the right place (about 70% vs 55–60%), so the crop that the model receives is already a restored view of the right region; a second restoration on the crop has little left to fix.
 - Crop cache hit rate 39–50% (vLLM moves the first box by a few pixels); misses were restored on the CPU, results unaffected.
 - Verdict: region-level restoration does not add to whole-image restoration on text. The best pipeline stays restore-then-zoom.
+
+### B1: the model decides whether to deblur the whole image (motion blur) (yes; reaches the oracle)
+- **What.** Two stages, DeepEyes prompt untouched. Stage 1: a separate single-turn query on the whole image at model size (no system prompt, greedy, ≤64 tokens), "Is this image too blurry to read its text reliably?" with two shuffled options (`--decide_prompt yn`) → `restore`. Stage 2: the unchanged DeepEyes episode on the Restormer-deblurred whole image (`global_cache_path`) if `restore`, else on the original. New policies `self_global` (both stages) and `decide` (stage 1 only); code in `src/agent.py` (`decide`, `decide_query`, `parse_decision`), `run.py`, tests in `tests/test_basic.py`.
+- **Why.** Whole-image restoration was so far always on (`global`) or rule-based. Can DeepEyes itself tell which images need it?
+- **Commands.** `queues/b1_self_global.txt` (GPU window for the `deblur_motion` cache of clean0 and motion_blur2, then `self_global` yn on clean and motion_blur 2) and `queues/b1_clean_global.txt` (`--policy global --tool deblur_motion` on clean). Tag `b1`, MME-RealWorld OCR, n=1000 per half, 0 errors, 0 unparsed decisions. Reused: e1 clean / motion_blur2 none, o2 motion_blur2 global deblur_motion.
+
+| policy (clean + motion blur 2, 2000 pairs) | clean | blur | pooled | restored clean / blur |
+|---|---|---|---|---|
+| never restore (e1) | 88.7 | 59.5 | 74.1 | 0 / 0 |
+| always restore (b1 clean global + o2) | 87.8 | 78.0 | 82.9 | 1000 / 1000 |
+| oracle (e1 clean + o2 blur) | 88.7 | 78.0 | 83.4 | 0 / 1000 |
+| **self-decide yn (live)** | **88.6** | **76.8** | **82.7** | 12 / 923 |
+
+- Decision: 92.3% of blurred images restored, 1.2% of clean ones; balanced decision accuracy 95.5%.
+- Self-decide vs oracle (pooled): +22/−35, p=0.11; vs always: +31/−35, p=0.71; vs never: +230/−58, p<1e-24.
+- Cost of a false alarm: none (the 12 restored clean images: 83.3 either way). Always-restore on clean: 87.8 vs 88.7 (+8/−17, p=0.11). Cost of a miss: the 77 blurred images not restored score 74.0 vs 89.6 if restored; 52 of them are book_map_poster (large text survives blur).
+- Live vs composed: on the 923 restored blurred images live self-decide = 77.0 = always-restore 77.0, so composing answers from existing never/always runs is valid (used in B2).
+- Stage-1 cost: ~5,900 prompt tokens per full-size image (~46% of a stage-2 episode's ~12,800). Whole-image Restormer ~10 s per image on clean and blurred alike (throttled RTX 3090; `results/b2/restore_cost.json`).
+- Verdict: for motion blur DeepEyes can decide by itself and reaches the oracle, but since false alarms cost no accuracy, always-restore is already close (82.9 vs 83.4). The value of deciding is compute (restoration GPU time ≈ half of always-restore), not accuracy. `results/b1/report.pdf` (+ `report_zh.pdf`) is the group-discussion summary.
